@@ -18,6 +18,11 @@ const CATEGORY_LIMITS: Record<ArticleCategory, number> = {
   global: 5,
 };
 
+// Una nota de Chile con más de estos días le deja su lugar a otra categoría.
+const CHILE_MAX_AGE_DAYS = 15;
+// Cuántas notas chilenas recientes traemos para elegir (primero las que tienen imagen).
+const CHILE_POOL = 20;
+
 const CATEGORY_META: Record<ArticleCategory, { label: string; short: string }> = {
   chile: { label: "Chile", short: "🇨🇱 Chile" },
   argentina: { label: "Argentina", short: "🇦🇷 Argentina" },
@@ -35,6 +40,11 @@ function interleave(groups: Article[][]): Article[] {
     for (const g of groups) if (g[i]) out.push(g[i]);
   }
   return out;
+}
+
+// Pone primero las notas con imagen, sin alterar el orden dentro de cada grupo.
+function withImagesFirst(list: Article[]): Article[] {
+  return [...list.filter((a) => a.image_url), ...list.filter((a) => !a.image_url)];
 }
 
 export default function Feed() {
@@ -93,23 +103,53 @@ export default function Feed() {
         .order("kickoff_at", { ascending: true });
       setLive(((lv as Match[]) || []).filter((x) => isLiveNow(x)));
 
-      // Una consulta por categoría con su propio límite, así ninguna tapa a otra.
-      const cats = Object.keys(CATEGORY_LIMITS) as ArticleCategory[];
-      const results = await Promise.all(
-        cats.map((cat) =>
-          supabase
-            .from("articles")
-            .select("*, source:source_id(*)")
-            .eq("category", cat)
-            .order("published_at", { ascending: false })
-            .limit(CATEGORY_LIMITS[cat])
-        )
-      );
-      const grouped: Record<ArticleCategory, Article[]> = { chile: [], argentina: [], global: [] };
-      cats.forEach((cat, i) => {
-        grouped[cat] = (results[i].data as Article[]) || [];
+      // Chile: solo notas recientes. Las otras categorías traen notas de sobra
+      // para ocupar los lugares que Chile no llegue a llenar.
+      const chileCutoff = new Date(Date.now() - CHILE_MAX_AGE_DAYS * 86400_000).toISOString();
+      const [cl, ar, gl] = await Promise.all([
+        supabase
+          .from("articles")
+          .select("*, source:source_id(*)")
+          .eq("category", "chile")
+          .gte("published_at", chileCutoff)
+          .order("published_at", { ascending: false })
+          .limit(CHILE_POOL),
+        supabase
+          .from("articles")
+          .select("*, source:source_id(*)")
+          .eq("category", "argentina")
+          .order("published_at", { ascending: false })
+          .limit(CATEGORY_LIMITS.argentina + CATEGORY_LIMITS.chile),
+        supabase
+          .from("articles")
+          .select("*, source:source_id(*)")
+          .eq("category", "global")
+          .order("published_at", { ascending: false })
+          .limit(CATEGORY_LIMITS.global + CATEGORY_LIMITS.chile),
+      ]);
+
+      const chile = withImagesFirst((cl.data as Article[]) || []).slice(0, CATEGORY_LIMITS.chile);
+      const argPool = withImagesFirst((ar.data as Article[]) || []);
+      const globPool = withImagesFirst((gl.data as Article[]) || []);
+
+      // Los lugares que Chile no llena se reparten entre Mundial y Argentina.
+      let nArg = Math.min(CATEGORY_LIMITS.argentina, argPool.length);
+      let nGlob = Math.min(CATEGORY_LIMITS.global, globPool.length);
+      let missing = CATEGORY_LIMITS.chile - chile.length;
+      let turn = 0;
+      while (missing > 0 && (nArg < argPool.length || nGlob < globPool.length)) {
+        const pickGlobal = turn % 2 === 0 ? nGlob < globPool.length : nArg >= argPool.length;
+        if (pickGlobal) nGlob++;
+        else nArg++;
+        missing--;
+        turn++;
+      }
+
+      setByCategory({
+        chile,
+        argentina: argPool.slice(0, nArg),
+        global: globPool.slice(0, nGlob),
       });
-      setByCategory(grouped);
 
       setLoading(false);
     })();
@@ -117,7 +157,11 @@ export default function Feed() {
 
   const visibleArticles = useMemo(() => {
     if (filter === "todo") {
-      return interleave([byCategory.chile, byCategory.argentina, byCategory.global]);
+      // Primero Chile (con imagen arriba), después el resto intercalado.
+      return [
+        ...byCategory.chile,
+        ...withImagesFirst(interleave([byCategory.argentina, byCategory.global])),
+      ];
     }
     return byCategory[filter];
   }, [filter, byCategory]);
