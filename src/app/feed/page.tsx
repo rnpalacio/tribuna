@@ -100,7 +100,7 @@ export default function Feed() {
         .select("*, home_team:home_team_id(*), away_team:away_team_id(*), competition:competition_id(*)")
         .neq("status", "final")
         .gte("kickoff_at", since)
-        .order("kickoff_at", { ascending: false });
+        .order("kickoff_at", { ascending: true });
       setLive(((lv as Match[]) || []).filter((x) => isLiveNow(x)));
 
       // Chile: solo notas recientes. Las otras categorías traen notas de sobra
